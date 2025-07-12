@@ -2,6 +2,8 @@
 (define-constant ERR-INVALID-DONATION (err u101))
 (define-constant ERR-DONATION-NOT-FOUND (err u102))
 (define-constant ERR-INVALID-STATUS (err u103))
+(define-constant ERR-ALREADY-VERIFIED (err u104))
+(define-constant ERR-INVALID-CONDITION (err u105))
 
 (define-data-var admin principal tx-sender)
 (define-data-var donation-counter uint u0)
@@ -26,6 +28,25 @@
 (define-map donor-donations
     { donor: principal }
     { donation-ids: (list 100 uint) }
+)
+
+(define-map donation-verifications
+    { donation-id: uint }
+    {
+        verified: bool,
+        condition-rating: uint,
+        verification-timestamp: uint,
+        notes: (string-ascii 128),
+    }
+)
+
+(define-map donor-reputation
+    { donor: principal }
+    {
+        total-donations: uint,
+        verified-donations: uint,
+        average-rating: uint,
+    }
 )
 
 (define-read-only (get-donation-by-recipient (recipient principal))
@@ -74,6 +95,25 @@
             ERR-INVALID-DONATION
         ) }
         )
+        (map-set donations { donation-id: donation-id } {
+            donor: tx-sender,
+            equipment-type: equipment-type,
+            quantity: quantity,
+            recipient: recipient,
+            status: "pending",
+            timestamp: stacks-block-height,
+        })
+        (let ((current-rep (default-to {
+                total-donations: u0,
+                verified-donations: u0,
+                average-rating: u0,
+            }
+                (map-get? donor-reputation { donor: tx-sender })
+            )))
+            (map-set donor-reputation { donor: tx-sender }
+                (merge current-rep { total-donations: (+ (get total-donations current-rep) u1) })
+            )
+        )
         (var-set donation-counter (+ donation-id u1))
         (ok donation-id)
     )
@@ -109,5 +149,76 @@
             (merge donation { status: new-status })
         )
         (ok true)
+    )
+)
+
+(define-public (verify-donation
+        (donation-id uint)
+        (condition-rating uint)
+        (notes (string-ascii 128))
+    )
+    (let ((donation (unwrap! (map-get? donations { donation-id: donation-id })
+            ERR-DONATION-NOT-FOUND
+        )))
+        (asserts! (is-eq tx-sender (get recipient donation)) ERR-NOT-AUTHORIZED)
+        (asserts! (and (>= condition-rating u1) (<= condition-rating u5))
+            ERR-INVALID-CONDITION
+        )
+        (asserts!
+            (is-none (map-get? donation-verifications { donation-id: donation-id }))
+            ERR-ALREADY-VERIFIED
+        )
+        (map-set donation-verifications { donation-id: donation-id } {
+            verified: true,
+            condition-rating: condition-rating,
+            verification-timestamp: stacks-block-height,
+            notes: notes,
+        })
+        (let (
+                (donor (get donor donation))
+                (current-rep (default-to {
+                    total-donations: u0,
+                    verified-donations: u0,
+                    average-rating: u0,
+                }
+                    (map-get? donor-reputation { donor: donor })
+                ))
+            )
+            (let (
+                    (new-verified (+ (get verified-donations current-rep) u1))
+                    (new-total-rating (+
+                        (* (get average-rating current-rep)
+                            (get verified-donations current-rep)
+                        )
+                        condition-rating
+                    ))
+                    (new-average (/ new-total-rating new-verified))
+                )
+                (map-set donor-reputation { donor: donor } {
+                    total-donations: (get total-donations current-rep),
+                    verified-donations: new-verified,
+                    average-rating: new-average,
+                })
+            )
+        )
+        (ok true)
+    )
+)
+
+(define-read-only (get-donation-verification (donation-id uint))
+    (match (map-get? donation-verifications { donation-id: donation-id })
+        verification (ok verification)
+        ERR-DONATION-NOT-FOUND
+    )
+)
+
+(define-read-only (get-donor-reputation (donor principal))
+    (match (map-get? donor-reputation { donor: donor })
+        reputation (ok reputation)
+        (ok {
+            total-donations: u0,
+            verified-donations: u0,
+            average-rating: u0,
+        })
     )
 )
