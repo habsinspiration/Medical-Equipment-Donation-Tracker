@@ -4,9 +4,13 @@
 (define-constant ERR-INVALID-STATUS (err u103))
 (define-constant ERR-ALREADY-VERIFIED (err u104))
 (define-constant ERR-INVALID-CONDITION (err u105))
+(define-constant ERR-REQUEST-NOT-FOUND (err u106))
+(define-constant ERR-INVALID-PRIORITY (err u107))
+(define-constant ERR-NO-MATCHING-DONATIONS (err u108))
 
 (define-data-var admin principal tx-sender)
 (define-data-var donation-counter uint u0)
+(define-data-var request-counter uint u0)
 
 (define-map donations
     { donation-id: uint }
@@ -47,6 +51,25 @@
         verified-donations: uint,
         average-rating: uint,
     }
+)
+
+(define-map equipment-requests
+    { request-id: uint }
+    {
+        requester: principal,
+        equipment-type: (string-ascii 64),
+        quantity-needed: uint,
+        priority-level: uint,
+        location: (string-ascii 128),
+        timestamp: uint,
+        status: (string-ascii 20),
+        matched-donation-id: (optional uint),
+    }
+)
+
+(define-map urgent-requests
+    { equipment-type: (string-ascii 64) }
+    { request-ids: (list 50 uint) }
 )
 
 (define-read-only (get-donation-by-recipient (recipient principal))
@@ -220,5 +243,114 @@
             verified-donations: u0,
             average-rating: u0,
         })
+    )
+)
+
+(define-public (create-equipment-request
+        (equipment-type (string-ascii 64))
+        (quantity-needed uint)
+        (priority-level uint)
+        (location (string-ascii 128))
+    )
+    (let (
+            (request-id (var-get request-counter))
+            (urgent-list (default-to { request-ids: (list) }
+                (map-get? urgent-requests { equipment-type: equipment-type })
+            ))
+        )
+        (asserts! (and (>= priority-level u1) (<= priority-level u3))
+            ERR-INVALID-PRIORITY
+        )
+        (asserts! (< (len (get request-ids urgent-list)) u50)
+            ERR-INVALID-DONATION
+        )
+        (map-set equipment-requests { request-id: request-id } {
+            requester: tx-sender,
+            equipment-type: equipment-type,
+            quantity-needed: quantity-needed,
+            priority-level: priority-level,
+            location: location,
+            timestamp: stacks-block-height,
+            status: "open",
+            matched-donation-id: none,
+        })
+        (if (is-eq priority-level u1)
+            (map-set urgent-requests { equipment-type: equipment-type } { request-ids: (unwrap!
+                (as-max-len? (append (get request-ids urgent-list) request-id)
+                    u50
+                )
+                ERR-INVALID-DONATION
+            ) }
+            )
+            true
+        )
+        (var-set request-counter (+ request-id u1))
+        (ok request-id)
+    )
+)
+
+(define-read-only (get-equipment-request (request-id uint))
+    (match (map-get? equipment-requests { request-id: request-id })
+        request (ok request)
+        ERR-REQUEST-NOT-FOUND
+    )
+)
+
+(define-read-only (get-urgent-requests-by-type (equipment-type (string-ascii 64)))
+    (match (map-get? urgent-requests { equipment-type: equipment-type })
+        urgent-data (ok (get request-ids urgent-data))
+        (ok (list))
+    )
+)
+
+(define-public (match-donation-to-request (donation-id uint))
+    (let (
+            (donation (unwrap! (map-get? donations { donation-id: donation-id })
+                ERR-DONATION-NOT-FOUND
+            ))
+            (equipment-type (get equipment-type donation))
+            (donation-quantity (get quantity donation))
+            (urgent-list (default-to { request-ids: (list) }
+                (map-get? urgent-requests { equipment-type: equipment-type })
+            ))
+        )
+        (asserts! (is-eq tx-sender (get donor donation)) ERR-NOT-AUTHORIZED)
+        (asserts! (is-eq (get status donation) "pending") ERR-INVALID-STATUS)
+        (asserts! (> (len (get request-ids urgent-list)) u0)
+            ERR-NO-MATCHING-DONATIONS
+        )
+        (let ((best-request-id (unwrap! (element-at (get request-ids urgent-list) u0)
+                ERR-NO-MATCHING-DONATIONS
+            )))
+            (let ((request (unwrap!
+                    (map-get? equipment-requests { request-id: best-request-id })
+                    ERR-REQUEST-NOT-FOUND
+                )))
+                (asserts! (<= (get quantity-needed request) donation-quantity)
+                    ERR-INVALID-DONATION
+                )
+                (map-set equipment-requests { request-id: best-request-id }
+                    (merge request {
+                        status: "matched",
+                        matched-donation-id: (some donation-id),
+                    })
+                )
+                (map-set donations { donation-id: donation-id }
+                    (merge donation {
+                        recipient: (get requester request),
+                        status: "matched",
+                    })
+                )
+                (let ((updated-list (unwrap!
+                        (slice? (get request-ids urgent-list) u1
+                            (len (get request-ids urgent-list))
+                        )
+                        ERR-INVALID-DONATION
+                    )))
+                    (map-set urgent-requests { equipment-type: equipment-type } { request-ids: updated-list })
+                )
+                (ok best-request-id)
+            )
+        )
     )
 )
