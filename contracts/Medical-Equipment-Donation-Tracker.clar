@@ -7,6 +7,7 @@
 (define-constant ERR-REQUEST-NOT-FOUND (err u106))
 (define-constant ERR-INVALID-PRIORITY (err u107))
 (define-constant ERR-NO-MATCHING-DONATIONS (err u108))
+(define-constant ERR-EXPIRED-EQUIPMENT (err u109))
 
 (define-data-var admin principal tx-sender)
 (define-data-var donation-counter uint u0)
@@ -21,6 +22,7 @@
         recipient: principal,
         status: (string-ascii 20),
         timestamp: uint,
+        expiration-date: (optional uint),
     }
 )
 
@@ -90,6 +92,7 @@
         (equipment-type (string-ascii 64))
         (quantity uint)
         (recipient principal)
+        (expiration-date (optional uint))
     )
     (let (
             (donation-id (var-get donation-counter))
@@ -125,6 +128,7 @@
             recipient: recipient,
             status: "pending",
             timestamp: stacks-block-height,
+            expiration-date: expiration-date,
         })
         (let ((current-rep (default-to {
                 total-donations: u0,
@@ -351,6 +355,30 @@
                 )
                 (ok best-request-id)
             )
+        )
+    )
+)
+
+(define-read-only (is-donation-expired (donation-id uint))
+    (let ((donation (unwrap! (map-get? donations { donation-id: donation-id })
+            ERR-DONATION-NOT-FOUND
+        )))
+        (match (get expiration-date donation)
+            expiry-block (ok (>= stacks-block-height expiry-block))
+            (ok false)
+        )
+    )
+)
+
+(define-read-only (get-valid-donations-by-type (equipment-type (string-ascii 64)))
+    (ok (list))
+)
+
+(define-private (check-donation-validity (donation-id uint))
+    (let ((donation (unwrap-panic (map-get? donations { donation-id: donation-id }))))
+        (match (get expiration-date donation)
+            expiry-block (< stacks-block-height expiry-block)
+            true
         )
     )
 )
