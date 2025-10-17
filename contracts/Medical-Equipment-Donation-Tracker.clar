@@ -374,6 +374,341 @@
     (ok (list))
 )
 
+;; ===== MEDICAL EQUIPMENT INVENTORY MANAGEMENT SYSTEM =====
+;; Independent feature for tracking equipment lifecycle and maintenance
+
+;; New error constants
+(define-constant ERR-EQUIPMENT-NOT-FOUND (err u200))
+(define-constant ERR-INVALID-CONDITION-RATING (err u201))
+(define-constant ERR-MAINTENANCE-OVERDUE (err u202))
+(define-constant ERR-EQUIPMENT-OUT-OF-SERVICE (err u203))
+(define-constant ERR-INVALID-UTILIZATION (err u204))
+
+;; New data variables
+(define-data-var equipment-counter uint u0)
+(define-data-var maintenance-threshold uint u1000) ;; blocks between maintenance
+
+;; Equipment inventory tracking
+(define-map equipment-inventory
+    { equipment-id: uint }
+    {
+        equipment-type: (string-ascii 64),
+        serial-number: (string-ascii 32),
+        manufacturer: (string-ascii 64),
+        model: (string-ascii 64),
+        acquisition-date: uint,
+        condition-rating: uint, ;; 1-5 scale
+        service-status: (string-ascii 20), ;; active, maintenance, retired
+        location: (string-ascii 128),
+        last-maintenance: uint,
+        next-maintenance-due: uint,
+        total-usage-hours: uint,
+        registered-by: principal,
+    }
+)
+
+;; Maintenance records
+(define-map maintenance-records
+    { equipment-id: uint, maintenance-id: uint }
+    {
+        maintenance-type: (string-ascii 32), ;; routine, repair, calibration
+        performed-by: principal,
+        maintenance-date: uint,
+        cost: uint,
+        notes: (string-ascii 256),
+        next-due-date: uint,
+    }
+)
+
+;; Equipment utilization tracking
+(define-map equipment-utilization
+    { equipment-id: uint }
+    {
+        total-assignments: uint,
+        current-assignment: (optional principal),
+        assignment-start: (optional uint),
+        utilization-rate: uint, ;; percentage
+        efficiency-score: uint, ;; 1-100
+    }
+)
+
+;; Equipment categories for analytics
+(define-map category-inventory
+    { equipment-type: (string-ascii 64) }
+    { equipment-ids: (list 200 uint) }
+)
+
+;; Location-based inventory
+(define-map location-inventory
+    { location: (string-ascii 128) }
+    { equipment-ids: (list 100 uint) }
+)
+
+;; === PUBLIC FUNCTIONS ===
+
+;; Register new equipment in inventory
+(define-public (register-equipment
+        (equipment-type (string-ascii 64))
+        (serial-number (string-ascii 32))
+        (manufacturer (string-ascii 64))
+        (model (string-ascii 64))
+        (location (string-ascii 128))
+        (initial-condition uint)
+    )
+    (let (
+            (equipment-id (var-get equipment-counter))
+            (category-list (default-to { equipment-ids: (list) }
+                (map-get? category-inventory { equipment-type: equipment-type })
+            ))
+            (location-list (default-to { equipment-ids: (list) }
+                (map-get? location-inventory { location: location })
+            ))
+        )
+        (asserts! (and (>= initial-condition u1) (<= initial-condition u5))
+            ERR-INVALID-CONDITION-RATING
+        )
+        (asserts! (< (len (get equipment-ids category-list)) u200)
+            ERR-INVALID-DONATION
+        )
+        (asserts! (< (len (get equipment-ids location-list)) u100)
+            ERR-INVALID-DONATION
+        )
+        
+        ;; Register equipment
+        (map-set equipment-inventory { equipment-id: equipment-id } {
+            equipment-type: equipment-type,
+            serial-number: serial-number,
+            manufacturer: manufacturer,
+            model: model,
+            acquisition-date: stacks-block-height,
+            condition-rating: initial-condition,
+            service-status: "active",
+            location: location,
+            last-maintenance: stacks-block-height,
+            next-maintenance-due: (+ stacks-block-height (var-get maintenance-threshold)),
+            total-usage-hours: u0,
+            registered-by: tx-sender,
+        })
+        
+        ;; Initialize utilization tracking
+        (map-set equipment-utilization { equipment-id: equipment-id } {
+            total-assignments: u0,
+            current-assignment: none,
+            assignment-start: none,
+            utilization-rate: u0,
+            efficiency-score: u100,
+        })
+        
+        ;; Update category inventory
+        (map-set category-inventory { equipment-type: equipment-type } { equipment-ids: (unwrap!
+            (as-max-len? (append (get equipment-ids category-list) equipment-id) u200)
+            ERR-INVALID-DONATION
+        ) })
+        
+        ;; Update location inventory
+        (map-set location-inventory { location: location } { equipment-ids: (unwrap!
+            (as-max-len? (append (get equipment-ids location-list) equipment-id) u100)
+            ERR-INVALID-DONATION
+        ) })
+        
+        (var-set equipment-counter (+ equipment-id u1))
+        (ok equipment-id)
+    )
+)
+
+;; Record maintenance activity
+(define-public (record-maintenance
+        (equipment-id uint)
+        (maintenance-type (string-ascii 32))
+        (cost uint)
+        (notes (string-ascii 256))
+        (new-condition-rating uint)
+    )
+    (let (
+            (equipment (unwrap! (map-get? equipment-inventory { equipment-id: equipment-id })
+                ERR-EQUIPMENT-NOT-FOUND
+            ))
+            (maintenance-id stacks-block-height)
+            (next-due (+ stacks-block-height (var-get maintenance-threshold)))
+        )
+        (asserts! (and (>= new-condition-rating u1) (<= new-condition-rating u5))
+            ERR-INVALID-CONDITION-RATING
+        )
+        
+        ;; Record maintenance
+        (map-set maintenance-records { equipment-id: equipment-id, maintenance-id: maintenance-id } {
+            maintenance-type: maintenance-type,
+            performed-by: tx-sender,
+            maintenance-date: stacks-block-height,
+            cost: cost,
+            notes: notes,
+            next-due-date: next-due,
+        })
+        
+        ;; Update equipment status
+        (map-set equipment-inventory { equipment-id: equipment-id }
+            (merge equipment {
+                condition-rating: new-condition-rating,
+                last-maintenance: stacks-block-height,
+                next-maintenance-due: next-due,
+                service-status: (if (< new-condition-rating u3) "maintenance" "active"),
+            })
+        )
+        
+        (ok maintenance-id)
+    )
+)
+
+;; Assign equipment to user
+(define-public (assign-equipment (equipment-id uint) (assignee principal))
+    (let (
+            (equipment (unwrap! (map-get? equipment-inventory { equipment-id: equipment-id })
+                ERR-EQUIPMENT-NOT-FOUND
+            ))
+            (utilization (unwrap! (map-get? equipment-utilization { equipment-id: equipment-id })
+                ERR-EQUIPMENT-NOT-FOUND
+            ))
+        )
+        (asserts! (is-eq (get service-status equipment) "active")
+            ERR-EQUIPMENT-OUT-OF-SERVICE
+        )
+        (asserts! (is-none (get current-assignment utilization))
+            ERR-INVALID-UTILIZATION
+        )
+        (asserts! (< stacks-block-height (get next-maintenance-due equipment))
+            ERR-MAINTENANCE-OVERDUE
+        )
+        
+        ;; Update utilization
+        (map-set equipment-utilization { equipment-id: equipment-id }
+            (merge utilization {
+                current-assignment: (some assignee),
+                assignment-start: (some stacks-block-height),
+                total-assignments: (+ (get total-assignments utilization) u1),
+            })
+        )
+        
+        (ok true)
+    )
+)
+
+;; Return equipment from assignment
+(define-public (return-equipment (equipment-id uint) (usage-hours uint))
+    (let (
+            (equipment (unwrap! (map-get? equipment-inventory { equipment-id: equipment-id })
+                ERR-EQUIPMENT-NOT-FOUND
+            ))
+            (utilization (unwrap! (map-get? equipment-utilization { equipment-id: equipment-id })
+                ERR-EQUIPMENT-NOT-FOUND
+            ))
+        )
+        (asserts! (is-some (get current-assignment utilization))
+            ERR-INVALID-UTILIZATION
+        )
+        (asserts! (or (is-eq tx-sender (unwrap-panic (get current-assignment utilization)))
+                     (is-eq tx-sender (get registered-by equipment)))
+            ERR-NOT-AUTHORIZED
+        )
+        
+        ;; Calculate new utilization metrics
+        (let (
+                (assignment-duration (- stacks-block-height 
+                    (unwrap-panic (get assignment-start utilization))))
+                (new-total-hours (+ (get total-usage-hours equipment) usage-hours))
+                (new-utilization-rate (/ (* usage-hours u100) assignment-duration))
+            )
+            
+            ;; Update equipment
+            (map-set equipment-inventory { equipment-id: equipment-id }
+                (merge equipment { total-usage-hours: new-total-hours })
+            )
+            
+            ;; Update utilization
+            (map-set equipment-utilization { equipment-id: equipment-id }
+                (merge utilization {
+                    current-assignment: none,
+                    assignment-start: none,
+                    utilization-rate: new-utilization-rate,
+                    efficiency-score: (let ((new-score (+ (get efficiency-score utilization) 
+                        (/ new-utilization-rate u10))))
+                        (if (> new-score u100) u100 new-score))
+                })
+            )
+        )
+        
+        (ok true)
+    )
+)
+
+;; === READ-ONLY FUNCTIONS ===
+
+;; Get equipment details
+(define-read-only (get-equipment (equipment-id uint))
+    (match (map-get? equipment-inventory { equipment-id: equipment-id })
+        equipment (ok equipment)
+        ERR-EQUIPMENT-NOT-FOUND
+    )
+)
+
+;; Get equipment utilization stats
+(define-read-only (get-equipment-utilization (equipment-id uint))
+    (match (map-get? equipment-utilization { equipment-id: equipment-id })
+        utilization (ok utilization)
+        ERR-EQUIPMENT-NOT-FOUND
+    )
+)
+
+;; Get equipment by category
+(define-read-only (get-equipment-by-category (equipment-type (string-ascii 64)))
+    (match (map-get? category-inventory { equipment-type: equipment-type })
+        category-data (ok (get equipment-ids category-data))
+        (ok (list))
+    )
+)
+
+;; Get equipment by location
+(define-read-only (get-equipment-by-location (location (string-ascii 128)))
+    (match (map-get? location-inventory { location: location })
+        location-data (ok (get equipment-ids location-data))
+        (ok (list))
+    )
+)
+
+;; Check if maintenance is overdue
+(define-read-only (is-maintenance-overdue (equipment-id uint))
+    (let ((equipment (unwrap! (map-get? equipment-inventory { equipment-id: equipment-id })
+            ERR-EQUIPMENT-NOT-FOUND
+        )))
+        (ok (>= stacks-block-height (get next-maintenance-due equipment)))
+    )
+)
+
+;; Get maintenance history for equipment
+(define-read-only (get-maintenance-record (equipment-id uint) (maintenance-id uint))
+    (match (map-get? maintenance-records { equipment-id: equipment-id, maintenance-id: maintenance-id })
+        record (ok record)
+        ERR-EQUIPMENT-NOT-FOUND
+    )
+)
+
+;; Calculate equipment efficiency score
+(define-read-only (calculate-equipment-efficiency (equipment-id uint))
+    (let (
+            (equipment (unwrap! (map-get? equipment-inventory { equipment-id: equipment-id })
+                ERR-EQUIPMENT-NOT-FOUND
+            ))
+            (utilization (unwrap! (map-get? equipment-utilization { equipment-id: equipment-id })
+                ERR-EQUIPMENT-NOT-FOUND
+            ))
+            (condition-factor (* (get condition-rating equipment) u20))
+            (utilization-factor (get utilization-rate utilization))
+            (age-penalty (/ (- stacks-block-height (get acquisition-date equipment)) u1000))
+            (age-factor (- u100 (if (> age-penalty u50) u50 age-penalty)))
+        )
+        (ok (/ (+ condition-factor utilization-factor age-factor) u3))
+    )
+)
+
 (define-private (check-donation-validity (donation-id uint))
     (let ((donation (unwrap-panic (map-get? donations { donation-id: donation-id }))))
         (match (get expiration-date donation)
