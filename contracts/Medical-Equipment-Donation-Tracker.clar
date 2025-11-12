@@ -409,7 +409,10 @@
 
 ;; Maintenance records
 (define-map maintenance-records
-    { equipment-id: uint, maintenance-id: uint }
+    {
+        equipment-id: uint,
+        maintenance-id: uint,
+    }
     {
         maintenance-type: (string-ascii 32), ;; routine, repair, calibration
         performed-by: principal,
@@ -473,7 +476,7 @@
         (asserts! (< (len (get equipment-ids location-list)) u100)
             ERR-INVALID-DONATION
         )
-        
+
         ;; Register equipment
         (map-set equipment-inventory { equipment-id: equipment-id } {
             equipment-type: equipment-type,
@@ -489,7 +492,7 @@
             total-usage-hours: u0,
             registered-by: tx-sender,
         })
-        
+
         ;; Initialize utilization tracking
         (map-set equipment-utilization { equipment-id: equipment-id } {
             total-assignments: u0,
@@ -498,19 +501,25 @@
             utilization-rate: u0,
             efficiency-score: u100,
         })
-        
+
         ;; Update category inventory
         (map-set category-inventory { equipment-type: equipment-type } { equipment-ids: (unwrap!
-            (as-max-len? (append (get equipment-ids category-list) equipment-id) u200)
+            (as-max-len? (append (get equipment-ids category-list) equipment-id)
+                u200
+            )
             ERR-INVALID-DONATION
-        ) })
-        
+        ) }
+        )
+
         ;; Update location inventory
         (map-set location-inventory { location: location } { equipment-ids: (unwrap!
-            (as-max-len? (append (get equipment-ids location-list) equipment-id) u100)
+            (as-max-len? (append (get equipment-ids location-list) equipment-id)
+                u100
+            )
             ERR-INVALID-DONATION
-        ) })
-        
+        ) }
+        )
+
         (var-set equipment-counter (+ equipment-id u1))
         (ok equipment-id)
     )
@@ -525,7 +534,8 @@
         (new-condition-rating uint)
     )
     (let (
-            (equipment (unwrap! (map-get? equipment-inventory { equipment-id: equipment-id })
+            (equipment (unwrap!
+                (map-get? equipment-inventory { equipment-id: equipment-id })
                 ERR-EQUIPMENT-NOT-FOUND
             ))
             (maintenance-id stacks-block-height)
@@ -534,9 +544,12 @@
         (asserts! (and (>= new-condition-rating u1) (<= new-condition-rating u5))
             ERR-INVALID-CONDITION-RATING
         )
-        
+
         ;; Record maintenance
-        (map-set maintenance-records { equipment-id: equipment-id, maintenance-id: maintenance-id } {
+        (map-set maintenance-records {
+            equipment-id: equipment-id,
+            maintenance-id: maintenance-id,
+        } {
             maintenance-type: maintenance-type,
             performed-by: tx-sender,
             maintenance-date: stacks-block-height,
@@ -544,28 +557,36 @@
             notes: notes,
             next-due-date: next-due,
         })
-        
+
         ;; Update equipment status
         (map-set equipment-inventory { equipment-id: equipment-id }
             (merge equipment {
                 condition-rating: new-condition-rating,
                 last-maintenance: stacks-block-height,
                 next-maintenance-due: next-due,
-                service-status: (if (< new-condition-rating u3) "maintenance" "active"),
+                service-status: (if (< new-condition-rating u3)
+                    "maintenance"
+                    "active"
+                ),
             })
         )
-        
+
         (ok maintenance-id)
     )
 )
 
 ;; Assign equipment to user
-(define-public (assign-equipment (equipment-id uint) (assignee principal))
+(define-public (assign-equipment
+        (equipment-id uint)
+        (assignee principal)
+    )
     (let (
-            (equipment (unwrap! (map-get? equipment-inventory { equipment-id: equipment-id })
+            (equipment (unwrap!
+                (map-get? equipment-inventory { equipment-id: equipment-id })
                 ERR-EQUIPMENT-NOT-FOUND
             ))
-            (utilization (unwrap! (map-get? equipment-utilization { equipment-id: equipment-id })
+            (utilization (unwrap!
+                (map-get? equipment-utilization { equipment-id: equipment-id })
                 ERR-EQUIPMENT-NOT-FOUND
             ))
         )
@@ -578,7 +599,7 @@
         (asserts! (< stacks-block-height (get next-maintenance-due equipment))
             ERR-MAINTENANCE-OVERDUE
         )
-        
+
         ;; Update utilization
         (map-set equipment-utilization { equipment-id: equipment-id }
             (merge utilization {
@@ -587,55 +608,70 @@
                 total-assignments: (+ (get total-assignments utilization) u1),
             })
         )
-        
+
         (ok true)
     )
 )
 
 ;; Return equipment from assignment
-(define-public (return-equipment (equipment-id uint) (usage-hours uint))
+(define-public (return-equipment
+        (equipment-id uint)
+        (usage-hours uint)
+    )
     (let (
-            (equipment (unwrap! (map-get? equipment-inventory { equipment-id: equipment-id })
+            (equipment (unwrap!
+                (map-get? equipment-inventory { equipment-id: equipment-id })
                 ERR-EQUIPMENT-NOT-FOUND
             ))
-            (utilization (unwrap! (map-get? equipment-utilization { equipment-id: equipment-id })
+            (utilization (unwrap!
+                (map-get? equipment-utilization { equipment-id: equipment-id })
                 ERR-EQUIPMENT-NOT-FOUND
             ))
         )
         (asserts! (is-some (get current-assignment utilization))
             ERR-INVALID-UTILIZATION
         )
-        (asserts! (or (is-eq tx-sender (unwrap-panic (get current-assignment utilization)))
-                     (is-eq tx-sender (get registered-by equipment)))
+        (asserts!
+            (or
+                (is-eq tx-sender
+                    (unwrap-panic (get current-assignment utilization))
+                )
+                (is-eq tx-sender (get registered-by equipment))
+            )
             ERR-NOT-AUTHORIZED
         )
-        
+
         ;; Calculate new utilization metrics
         (let (
-                (assignment-duration (- stacks-block-height 
-                    (unwrap-panic (get assignment-start utilization))))
+                (assignment-duration (- stacks-block-height
+                    (unwrap-panic (get assignment-start utilization))
+                ))
                 (new-total-hours (+ (get total-usage-hours equipment) usage-hours))
                 (new-utilization-rate (/ (* usage-hours u100) assignment-duration))
             )
-            
             ;; Update equipment
             (map-set equipment-inventory { equipment-id: equipment-id }
                 (merge equipment { total-usage-hours: new-total-hours })
             )
-            
+
             ;; Update utilization
             (map-set equipment-utilization { equipment-id: equipment-id }
                 (merge utilization {
                     current-assignment: none,
                     assignment-start: none,
                     utilization-rate: new-utilization-rate,
-                    efficiency-score: (let ((new-score (+ (get efficiency-score utilization) 
-                        (/ new-utilization-rate u10))))
-                        (if (> new-score u100) u100 new-score))
+                    efficiency-score: (let ((new-score (+ (get efficiency-score utilization)
+                            (/ new-utilization-rate u10)
+                        )))
+                        (if (> new-score u100)
+                            u100
+                            new-score
+                        )
+                    ),
                 })
             )
         )
-        
+
         (ok true)
     )
 )
@@ -684,8 +720,14 @@
 )
 
 ;; Get maintenance history for equipment
-(define-read-only (get-maintenance-record (equipment-id uint) (maintenance-id uint))
-    (match (map-get? maintenance-records { equipment-id: equipment-id, maintenance-id: maintenance-id })
+(define-read-only (get-maintenance-record
+        (equipment-id uint)
+        (maintenance-id uint)
+    )
+    (match (map-get? maintenance-records {
+        equipment-id: equipment-id,
+        maintenance-id: maintenance-id,
+    })
         record (ok record)
         ERR-EQUIPMENT-NOT-FOUND
     )
@@ -694,16 +736,22 @@
 ;; Calculate equipment efficiency score
 (define-read-only (calculate-equipment-efficiency (equipment-id uint))
     (let (
-            (equipment (unwrap! (map-get? equipment-inventory { equipment-id: equipment-id })
+            (equipment (unwrap!
+                (map-get? equipment-inventory { equipment-id: equipment-id })
                 ERR-EQUIPMENT-NOT-FOUND
             ))
-            (utilization (unwrap! (map-get? equipment-utilization { equipment-id: equipment-id })
+            (utilization (unwrap!
+                (map-get? equipment-utilization { equipment-id: equipment-id })
                 ERR-EQUIPMENT-NOT-FOUND
             ))
             (condition-factor (* (get condition-rating equipment) u20))
             (utilization-factor (get utilization-rate utilization))
             (age-penalty (/ (- stacks-block-height (get acquisition-date equipment)) u1000))
-            (age-factor (- u100 (if (> age-penalty u50) u50 age-penalty)))
+            (age-factor (- u100
+                (if (> age-penalty u50)
+                    u50
+                    age-penalty
+                )))
         )
         (ok (/ (+ condition-factor utilization-factor age-factor) u3))
     )
@@ -715,5 +763,97 @@
             expiry-block (< stacks-block-height expiry-block)
             true
         )
+    )
+)
+
+(define-map delegated-verifiers
+    {
+        recipient: principal,
+        verifier: principal,
+    }
+    { allowed: bool }
+)
+
+(define-public (authorize-verifier (verifier principal))
+    (begin
+        (map-set delegated-verifiers {
+            recipient: tx-sender,
+            verifier: verifier,
+        } { allowed: true }
+        )
+        (ok true)
+    )
+)
+
+(define-public (revoke-verifier (verifier principal))
+    (begin
+        (map-set delegated-verifiers {
+            recipient: tx-sender,
+            verifier: verifier,
+        } { allowed: false }
+        )
+        (ok true)
+    )
+)
+
+(define-public (verify-donation-delegated
+        (donation-id uint)
+        (condition-rating uint)
+        (notes (string-ascii 128))
+    )
+    (let (
+            (donation (unwrap! (map-get? donations { donation-id: donation-id })
+                ERR-DONATION-NOT-FOUND
+            ))
+            (recipient (get recipient donation))
+            (delegated (default-to { allowed: false }
+                (map-get? delegated-verifiers {
+                    recipient: recipient,
+                    verifier: tx-sender,
+                })
+            ))
+        )
+        (asserts! (get allowed delegated) ERR-NOT-AUTHORIZED)
+        (asserts! (and (>= condition-rating u1) (<= condition-rating u5))
+            ERR-INVALID-CONDITION
+        )
+        (asserts!
+            (is-none (map-get? donation-verifications { donation-id: donation-id }))
+            ERR-ALREADY-VERIFIED
+        )
+        (map-set donation-verifications { donation-id: donation-id } {
+            verified: true,
+            condition-rating: condition-rating,
+            verification-timestamp: stacks-block-height,
+            notes: notes,
+        })
+        (let (
+                (donor (get donor donation))
+                (current-rep (default-to {
+                    total-donations: u0,
+                    verified-donations: u0,
+                    average-rating: u0,
+                }
+                    (map-get? donor-reputation { donor: donor })
+                ))
+            )
+            (let (
+                    (new-verified (+ (get verified-donations current-rep) u1))
+                    (new-total-rating (+
+                        (* (get average-rating current-rep)
+                            (get verified-donations current-rep)
+                        )
+                        condition-rating
+                    ))
+                    (new-average (/ new-total-rating new-verified))
+                )
+                (map-set donor-reputation { donor: donor } {
+                    total-donations: (get total-donations current-rep),
+                    verified-donations: new-verified,
+                    average-rating: new-average,
+                })
+            )
+        )
+        (ok true)
     )
 )
